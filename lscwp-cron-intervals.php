@@ -2,7 +2,7 @@
 /**
  * Plugin Name:  LiteSpeed Cron Intervals
  * Description:  Custom run intervals for LiteSpeed Cache cron tasks. Survives LSCWP re-registration.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Requires PHP: 7.0
  * License:      GPLv2 or later
  */
@@ -11,10 +11,11 @@ defined( 'ABSPATH' ) || exit;
 
 final class LSCCI {
 	const OPT    = 'lscci_intervals';
+	const LOG    = 'lscci_last_runs';
 	const PREFIX = 'lscci_every_';
 	const MIN    = 30;
 
-    // Per-hook minimum intervals (seconds). QUIC.cloud allows 1 optm request per 5 min.
+	// Per-hook minimum intervals (seconds). QUIC.cloud allows 1 optm request per 5 min.
 	const HOOK_MIN = [
 		'litespeed_task_imgoptm_req' => 300,
 	];
@@ -23,13 +24,26 @@ final class LSCCI {
 		'litespeed_task_ucss'         => 'Unique CSS (UCSS)',
 		'litespeed_task_ccss'         => 'Critical CSS (CCSS)',
 		'litespeed_task_vpi'          => 'Viewport Images (VPI)',
+		'litespeed_task_fpo'          => 'Full Page Optimization (FPO)',
 		'litespeed_task_lqip'         => 'LQIP Placeholder',
-		'litespeed_task_optimax'      => 'OptimaX',
 		'litespeed_task_avatar'       => 'Gravatar Cache',
 		'litespeed_task_imgoptm_req'  => 'Image Optm – Auto Request',
 		'litespeed_task_imgoptm_pull' => 'Image Optm – Pull',
 		'litespeed_task_crawler'      => 'Crawler',
 		'litespeed_task_guest_sync'   => 'Guest Mode IP/UA Sync',
+	];
+
+	// Queue-driven QUIC.cloud services: hook => [ service id, LSCWP class ].
+	const QUEUES = [
+		'litespeed_task_ucss' => [ 'ucss', 'LiteSpeed\\UCSS' ],
+		'litespeed_task_ccss' => [ 'ccss', 'LiteSpeed\\CSS' ],
+		'litespeed_task_vpi'  => [ 'vpi', 'LiteSpeed\\VPI' ],
+		'litespeed_task_fpo'  => [ 'fpo', 'LiteSpeed\\FPO' ],
+	];
+
+	// Hooks LSCWP no longer has: hook => LSCWP version that removed it. LSCWP leaves their events behind.
+	const REMOVED = [
+		'litespeed_task_optimax' => '7.9.5',
 	];
 
 	const PRESETS = [ 60, 120, 300, 600, 900, 1800, 3600, 21600, 43200, 86400 ];
@@ -40,9 +54,84 @@ final class LSCCI {
 		add_action( 'admin_init', [ __CLASS__, 'sync' ], 99 );
 		add_action( 'admin_menu', [ __CLASS__, 'menu' ] );
 		add_action( 'admin_post_lscci_save', [ __CLASS__, 'save' ] );
+		foreach ( array_keys( self::HOOKS ) as $hook ) {
+			add_action( $hook, [ __CLASS__, 'run_start' ], -9999 );
+			add_action( $hook, [ __CLASS__, 'run_end' ], 9999 );
+		}
 	}
 
-    public static function min_for( $hook ) {
+	/* ---------- Run log and queue status ---------- */
+
+	// Queued items, or null when it can't be read.
+	public static function queue( $hook ) {
+		if ( ! isset( self::QUEUES[ $hook ] ) ) return null;
+		list( $svc, $class ) = self::QUEUES[ $hook ];
+		if ( ! class_exists( $class ) || ! is_callable( [ $class, 'cls' ] ) ) return null;
+		$obj = $class::cls();
+		if ( ! is_callable( [ $obj, 'load_queue' ] ) ) return null;
+		$q = $obj->load_queue( $svc );
+		return is_array( $q ) ? $q : [];
+	}
+
+	private static function log_run( $data ) {
+		if ( ! wp_doing_cron() ) return;
+		$hook = current_filter();
+		$log  = get_option( self::LOG, [] );
+		if ( ! is_array( $log ) ) $log = [];
+		$q            = self::queue( $hook );
+		$data         = $data + [ 'n' => null === $q ? null : count( $q ) ];
+		$log[ $hook ] = 'start' === $data['at']
+			? [ 'start' => time(), 'before' => $data['n'] ]
+			: array_merge( isset( $log[ $hook ] ) ? $log[ $hook ] : [], [ 'end' => time(), 'after' => $data['n'] ] );
+		update_option( self::LOG, $log, false );
+	}
+
+	public static function run_start() {
+		self::log_run( [ 'at' => 'start' ] );
+	}
+
+	public static function run_end() {
+		self::log_run( [ 'at' => 'end' ] );
+	}
+
+	public static function last_run( $hook ) {
+		$log = get_option( self::LOG, [] );
+		if ( empty( $log[ $hook ]['start'] ) ) return 'never recorded';
+		$r   = $log[ $hook ];
+		$out = human_time_diff( $r['start'], time() ) . ' ago';
+		if ( ! isset( $r['end'] ) ) return $out . ' (running or interrupted)';
+		if ( isset( $r['before'], $r['after'] ) ) $out .= sprintf( ' (queue %d → %d)', $r['before'], $r['after'] );
+		return $out;
+	}
+
+	// What the next run will find. Mirrors LSCWP's own checks; read-only.
+	public static function queue_status( $hook ) {
+		$q = self::queue( $hook );
+		if ( null === $q ) return '—';
+		if ( ! $q ) return 'Empty: nothing to send';
+		list( $svc, $class ) = self::QUEUES[ $hook ];
+		$n = count( $q ) . ' queued';
+
+		if ( is_callable( [ 'LiteSpeed\\Cloud', 'cls' ] ) ) {
+			$cloud = \LiteSpeed\Cloud::cls();
+			$hot   = is_callable( [ $cloud, 'service_hot' ] ) ? (int) $cloud->service_hot( $svc ) : 0;
+			if ( $hot > 0 ) return $n . ', QUIC.cloud cool-down: ' . $hot . ' sec left';
+		}
+
+		$curr = is_callable( [ $class, 'get_summary' ] ) ? (int) $class::get_summary( 'curr_request_' . $svc ) : 0;
+		$left = $curr ? $curr + 300 - time() : 0;
+		if ( $left > 0 && ! apply_filters( 'litespeed_conf', 'debug' ) ) {
+			return $n . ', LSCWP pause after an unfinished request: ' . $left . ' sec left';
+		}
+
+		$waiting = 0;
+		foreach ( $q as $row ) {
+			if ( is_array( $row ) && ! empty( $row['try_later'] ) && (int) $row['try_later'] > time() ) $waiting++;
+		}
+		return $n . ( $waiting ? ', ' . $waiting . ' waiting for a QUIC.cloud result' : '' );
+	}
+
+	public static function min_for( $hook ) {
 		return isset( self::HOOK_MIN[ $hook ] ) ? self::HOOK_MIN[ $hook ] : self::MIN;
 	}
 
@@ -89,6 +178,12 @@ final class LSCCI {
 
 	// Move existing events to the chosen schedule, or hand back to LSCWP default.
 	public static function sync() {
+		foreach ( self::REMOVED as $hook => $ver ) {
+			if ( defined( 'LSCWP_V' ) && version_compare( LSCWP_V, $ver, '>=' ) && wp_next_scheduled( $hook ) ) {
+				wp_clear_scheduled_hook( $hook );
+			}
+		}
+
 		$map = self::map();
 		foreach ( array_keys( self::HOOKS ) as $hook ) {
 			$e = wp_get_scheduled_event( $hook );
@@ -128,7 +223,7 @@ final class LSCCI {
 		foreach ( array_keys( self::HOOKS ) as $hook ) {
 			$sel = isset( $in[ $hook ]['sel'] ) ? sanitize_text_field( $in[ $hook ]['sel'] ) : '';
 			$sec = ( 'custom' === $sel ) ? absint( isset( $in[ $hook ]['custom'] ) ? $in[ $hook ]['custom'] : 0 ) : absint( $sel );
-            if ( $sec ) $out[ $hook ] = max( self::min_for( $hook ), $sec );
+			if ( $sec ) $out[ $hook ] = max( self::min_for( $hook ), $sec );
 		}
 		update_option( self::OPT, $out, false );
 		self::sync();
@@ -150,8 +245,8 @@ final class LSCCI {
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="lscci_save">
 				<?php wp_nonce_field( 'lscci_save' ); ?>
-				<table class="widefat striped" style="max-width:1000px">
-					<thead><tr><th>Task</th><th>Hook</th><th>Current schedule</th><th>Next run</th><th>Interval</th></tr></thead>
+				<table class="widefat striped" style="max-width:1300px">
+					<thead><tr><th>Task</th><th>Hook</th><th>Current schedule</th><th>Next run</th><th>Last cron run</th><th>Queue</th><th>Interval</th></tr></thead>
 					<tbody>
 					<?php foreach ( self::HOOKS as $hook => $label ) :
 						$e      = wp_get_scheduled_event( $hook );
@@ -159,7 +254,7 @@ final class LSCCI {
 						$custom = $cur && ! in_array( $cur, self::PRESETS, true );
 						?>
 						<tr>
-                            <td><strong><?php echo esc_html( $label ); ?></strong>
+							<td><strong><?php echo esc_html( $label ); ?></strong>
 								<?php if ( isset( self::HOOK_MIN[ $hook ] ) ) : ?>
 									<br><small>Min: <?php echo esc_html( self::human( self::HOOK_MIN[ $hook ] ) ); ?> (QUIC.cloud rate limit)</small>
 								<?php endif; ?>
@@ -167,10 +262,12 @@ final class LSCCI {
 							<td><code><?php echo esc_html( $hook ); ?></code></td>
 							<td><?php echo $e ? esc_html( $e->schedule ?: 'single' ) : '<em>not scheduled</em>'; ?></td>
 							<td><?php echo $e ? esc_html( human_time_diff( time(), $e->timestamp ) . ( $e->timestamp < time() ? ' ago (due)' : '' ) ) : '—'; ?></td>
+							<td><?php echo esc_html( self::last_run( $hook ) ); ?></td>
+							<td><?php echo esc_html( self::queue_status( $hook ) ); ?></td>
 							<td>
 								<select name="lscci[<?php echo esc_attr( $hook ); ?>][sel]" onchange="this.nextElementSibling.style.display=this.value==='custom'?'inline-block':'none'">
 									<option value="">LSCWP default</option>
-                                    <?php foreach ( self::PRESETS as $p ) : if ( $p < self::min_for( $hook ) ) continue; ?>
+									<?php foreach ( self::PRESETS as $p ) : if ( $p < self::min_for( $hook ) ) continue; ?>
 										<option value="<?php echo (int) $p; ?>" <?php selected( $cur, $p ); ?>><?php echo esc_html( self::human( $p ) ); ?></option>
 									<?php endforeach; ?>
 									<option value="custom" <?php selected( $custom ); ?>>Custom (seconds)</option>
@@ -184,7 +281,8 @@ final class LSCCI {
 					<?php endforeach; ?>
 					</tbody>
 				</table>
-				<p class="description">"Not scheduled" means the feature is off in LiteSpeed Cache or it is waiting on a QUIC.cloud <code>try_later</code> timeout. Your interval is applied automatically when LSCWP schedules it again.</p>
+				<p class="description">"Not scheduled" means the feature is off in LiteSpeed Cache. Your interval is applied automatically when LSCWP schedules it again.</p>
+				<p class="description">Since LSCWP 7.9.5, one UCSS, CCSS, VPI or FPO run sends every page that is due, not just one. A run that finds an empty queue sends nothing and adds nothing to the QUIC.cloud history.</p>
 				<?php submit_button( 'Save Intervals' ); ?>
 			</form>
 		</div>
@@ -197,4 +295,5 @@ register_deactivation_hook( __FILE__, [ 'LSCCI', 'cleanup' ] );
 register_uninstall_hook( __FILE__, 'lscci_uninstall' );
 function lscci_uninstall() {
 	delete_option( LSCCI::OPT );
+	delete_option( LSCCI::LOG );
 }
